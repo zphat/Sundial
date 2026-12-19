@@ -15,7 +15,7 @@ const DEFAULT_SETTINGS={
   startStyle:'banner', remindStyle:'banner', bannerPos:'top', bannerSecs:30,
   sounds:{enabled:true, volume:.7, remind:'tick2', start:'chord', repeat:0, ui:true},
   voice:{enabled:true, hotkey:'Ctrl+Shift+Space', autoAdd:false},
-  quick:{hotkey:'Ctrl+Space'},
+  quick:{hotkey:'Ctrl+Space', slash:false},
   onboarded:false,
   routinesEnabled:false,
   ai:{enabled:false, provider:'anthropic', model:'claude-opus-5-5', baseUrl:'', keysInBrowser:{}},
@@ -26,8 +26,8 @@ const DEFAULT_SETTINGS={
 // Starter routines, written in the same one-line syntax as the quick-add. Users edit these; new users never see them unless they turn routines on.
 const ROUTINE_TEMPLATE=[
   {name:'Morning',lines:['Coffee and plan the day 8am 15m #admin','Move: walk or gym 8:30am 45m #health','Inbox to zero 9:30am 30m #work']},
-  {name:'Deep work',lines:['Deep work block 10am 2h #work silent','Lunch away from the desk 12:30pm 45m #health','Second block 2pm 90m #work']},
-  {name:'Evening',lines:['Tidy the desk 6pm 10m #admin','Plan tomorrow 9pm 10m #admin','Screens off 10pm #health silent']},
+  {name:'Deep work',lines:['Deep work block 10am 2h #work /silent','Lunch away from the desk 12:30pm 45m #health','Second block 2pm 90m #work']},
+  {name:'Evening',lines:['Tidy the desk 6pm 10m #admin','Plan the next day 9pm 10m #admin','Screens off 10pm #health /silent']},
 ];
 let state={tasks:[],labels:Object.fromEntries(COLORS),notes:{},notesTs:{},labelsTs:0,routinesTs:0,tombstones:{},fired:{},oplog:[],routines:[],device:null,schema:SCHEMA,
   layout:{cal:true,board:true,tl:true,wl:240,wr:320,hc:300,hb:0,ht:320,mode:'auto',lock:{cal:false,board:true,tl:true}},settings:JSON.parse(JSON.stringify(DEFAULT_SETTINGS)),carryDismissed:null};
@@ -156,10 +156,15 @@ const epoch=(date,min)=>{const d=fromYmd(date);d.setMinutes(min||0);return d.get
 
 // ---------- parser ----------
 // "dentist 10:15am 45m #health tmrw every week remind 1h !"  -> fields + preview chips
+// Words and slashes. A rule that starts with a word (tomorrow, friday, daily, noon, nov 28, remind 1h) also takes a
+// slash in front: /tomorrow. With Settings, General, "Slash for keywords" on (settings.quick.slash) the slash is
+// needed, so a title can hold any word. What starts with a digit, # or ! is read either way: 3pm, 45m, 11/28.
+// Silencing always takes the slash (/silent, /quiet, /mute): those are words people put in titles.
 function parse(raw,baseDate){
   let s=' '+raw+' ';const out={title:'',time:null,dur:null,color:null,date:baseDate,notify:null,repeat:null,remind:null,hits:[]};
   // a rule that returns false leaves its words in the title (a clock or a date that cannot exist is not one)
   const take=(re,fn)=>{const m=s.match(re);if(m&&fn(m)!==false)s=s.replace(re,' ')};
+  const P=S().quick&&S().quick.slash?'\\/':'\\/?',word=body=>new RegExp('\\s'+P+body+'\\s','i');
   // whole month names only: "marketing 3" and "decide 2" are not dates
   const MONRE='(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)';
   let explicit=false;
@@ -172,33 +177,33 @@ function parse(raw,baseDate){
     let start=at(h1,n1,pm(m[3]||m[6]));if(!m[3]&&start>=end)start=at(h1,n1,!pm(m[6]));
     span(start,end)});
   if(out.time==null)take(/\s(\d{1,2}):(\d{2})\s*(?:-|–|—|to)\s*(\d{1,2}):(\d{2})\s/,m=>{if(+m[1]>23||+m[3]>23||+m[2]>59||+m[4]>59)return false;span(+m[1]*60+(+m[2]),+m[3]*60+(+m[4]))});
-  if(out.time==null)take(/\s(?:at\s+)?(noon|midday|midnight)\s/i,m=>{out.time=/midnight/i.test(m[1])?0:720;out.hits.push('⏰ '+fmtTime(out.time))});
+  if(out.time==null)take(word('(?:at\\s+)?(noon|midday|midnight)'),m=>{out.time=/midnight/i.test(m[1])?0:720;out.hits.push('⏰ '+fmtTime(out.time))});
   if(out.time==null)take(/\s(\d{1,2})(?::(\d{2}))?\s*(am|pm|a|p)\s/i,m=>{if(+m[1]<1||+m[1]>12||+(m[2]||0)>59)return false;let h=+m[1]%12;if(/^p/i.test(m[3]))h+=12;out.time=h*60+(+(m[2]||0));out.hits.push('⏰ '+fmtTime(out.time))});
   if(out.time==null)take(/\s(\d{1,2}):(\d{2})\s/,m=>{if(+m[1]>23||+m[2]>59)return false;out.time=(+m[1])*60+(+m[2]);out.hits.push('⏰ '+fmtTime(out.time))});
-  if(out.time==null)take(/\sat\s(\d{1,2})\s/i,m=>{let h=+m[1];if(h>23)return false;if(h<7)h+=12;out.time=h*60;out.hits.push('⏰ '+fmtTime(out.time))});
+  if(out.time==null)take(word('at\\s(\\d{1,2})'),m=>{let h=+m[1];if(h>23)return false;if(h<7)h+=12;out.time=h*60;out.hits.push('⏰ '+fmtTime(out.time))});
   // the reminder goes first, or "remind 1h" would be read as a one-hour task
-  take(/\s(?:remind|r)\s*(\d+)\s*(m|min|mins|minutes?|h|hr|hrs|hours?|d|days?)\s*(?:before|ahead|early)?\s/i,m=>{const n=+m[1];const u=m[2][0].toLowerCase();out.remind=u==='h'?n*60:u==='d'?n*1440:n;out.hits.push('🔔 '+fmtLead(out.remind))});
+  take(word('(?:remind|r)\\s*(\\d+)\\s*(m|min|mins|minutes?|h|hr|hrs|hours?|d|days?)\\s*(?:before|ahead|early)?'),m=>{const n=+m[1];const u=m[2][0].toLowerCase();out.remind=u==='h'?n*60:u==='d'?n*1440:n;out.hits.push('🔔 '+fmtLead(out.remind))});
   take(/\sfor\s(\d+(?:\.\d+)?)\s*(h|hr|hrs|hour|hours)\s*(\d{1,2})?\s*(m|min)?\s/i,m=>{out.dur=Math.round(+m[1]*60)+(+(m[3]||0));out.hits.push('⧗ '+fmtDur(out.dur))});
   if(out.dur==null)take(/\s(\d+(?:\.\d+)?)\s*(h|hr|hrs|hour|hours)\s*(\d{1,2})?\s*(m|min)?\s/i,m=>{out.dur=Math.round(+m[1]*60)+(+(m[3]||0));out.hits.push('⧗ '+fmtDur(out.dur))});
   if(out.dur==null)take(/\s(?:for\s)?(\d{1,3})\s*(m|min|mins|minutes?)\s/i,m=>{out.dur=+m[1];out.hits.push('⧗ '+fmtDur(out.dur))});
-  if(out.dur==null)take(/\s(?:for\s)?(half an hour|an hour|one hour|two hours)\s/i,m=>{out.dur={'half an hour':30,'an hour':60,'one hour':60,'two hours':120}[m[1].toLowerCase()];out.hits.push('⧗ '+fmtDur(out.dur))});
+  if(out.dur==null)take(word('(?:for\\s)?(half an hour|an hour|one hour|two hours)'),m=>{out.dur={'half an hour':30,'an hour':60,'one hour':60,'two hours':120}[m[1].toLowerCase()];out.hits.push('⧗ '+fmtDur(out.dur))});
   // the first #word that names a label (its name without spaces) is taken; any other #word stays where it was typed
   for(const m of s.matchAll(/\s#([^\s#]+)(?=\s)/g)){const w=m[1].toLowerCase();const c=COLORS.find(([k,l])=>k===w||tagOf(state.labels[k]||l)===w);if(c){out.color=c[0];out.hits.push({sw:c[0],label:state.labels[c[0]]});s=s.slice(0,m.index)+' '+s.slice(m.index+m[0].length);break}}
-  take(/\s(every\s*day|daily)\s/i,()=>{out.repeat='daily';out.hits.push('↻ daily')});
-  take(/\s(every\s*weekday|weekdays)\s/i,()=>{out.repeat='weekdays';out.hits.push('↻ weekdays')});
-  take(/\s(every\s*week|weekly)\s/i,()=>{out.repeat='weekly';out.hits.push('↻ weekly')});
-  take(/\s(every\s*month|monthly)\s/i,()=>{out.repeat='monthly';out.hits.push('↻ monthly')});
-  take(/\s(today|tod|tonight)\s/i,m=>{out.date=todayStr();if(/tonight/i.test(m[1])&&out.time==null){out.time=19*60;out.hits.push('⏰ '+fmtTime(out.time))}out.hits.push('📅 today')});
-  take(/\s(tomorrow|tmr|tmrw|tmw)\s/i,()=>{out.date=addDays(todayStr(),1);out.hits.push('📅 tomorrow')});
-  take(/\snext\s*week\s/i,()=>{out.date=addDays(baseDate,7);out.hits.push('📅 '+dowName(out.date)+' '+fromYmd(out.date).getDate())});
-  take(/\sin\s(\d{1,2})\s*(d|days?)\s/i,m=>{out.date=addDays(todayStr(),+m[1]);out.hits.push('📅 '+dowName(out.date)+' '+fromYmd(out.date).getDate())});
-  take(new RegExp('\\s'+MONRE+'\\s*(\\d{1,2})(?:st|nd|rd|th)?\\s','i'),m=>{const mi=['jan','feb','mar','apr','may','jun','jul','aug','sep','oct','nov','dec'].indexOf(m[1].toLowerCase().slice(0,3));if(+m[2]<1||+m[2]>31)return false;const n=new Date();let d=new Date(n.getFullYear(),mi,+m[2]);if(ymd(d)<todayStr())d.setFullYear(d.getFullYear()+1);out.date=ymd(d);explicit=true;out.hits.push('📅 '+MON[mi].slice(0,3)+' '+(+m[2]))});
+  take(word('(every\\s*day|daily)'),()=>{out.repeat='daily';out.hits.push('↻ daily')});
+  take(word('(every\\s*weekday|weekdays)'),()=>{out.repeat='weekdays';out.hits.push('↻ weekdays')});
+  take(word('(every\\s*week|weekly)'),()=>{out.repeat='weekly';out.hits.push('↻ weekly')});
+  take(word('(every\\s*month|monthly)'),()=>{out.repeat='monthly';out.hits.push('↻ monthly')});
+  take(word('(today|tod|tonight)'),m=>{out.date=todayStr();if(/tonight/i.test(m[1])&&out.time==null){out.time=19*60;out.hits.push('⏰ '+fmtTime(out.time))}out.hits.push('📅 today')});
+  take(word('(tomorrow|tmr|tmrw|tmw)'),()=>{out.date=addDays(todayStr(),1);out.hits.push('📅 tomorrow')});
+  take(word('next\\s*week'),()=>{out.date=addDays(baseDate,7);out.hits.push('📅 '+dowName(out.date)+' '+fromYmd(out.date).getDate())});
+  take(word('in\\s(\\d{1,2})\\s*(d|days?)'),m=>{out.date=addDays(todayStr(),+m[1]);out.hits.push('📅 '+dowName(out.date)+' '+fromYmd(out.date).getDate())});
+  take(word(MONRE+'\\s*(\\d{1,2})(?:st|nd|rd|th)?'),m=>{const mi=['jan','feb','mar','apr','may','jun','jul','aug','sep','oct','nov','dec'].indexOf(m[1].toLowerCase().slice(0,3));if(+m[2]<1||+m[2]>31)return false;const n=new Date();let d=new Date(n.getFullYear(),mi,+m[2]);if(ymd(d)<todayStr())d.setFullYear(d.getFullYear()+1);out.date=ymd(d);explicit=true;out.hits.push('📅 '+MON[mi].slice(0,3)+' '+(+m[2]))});
   take(/\s(\d{1,2})\/(\d{1,2})\s/,m=>{if(+m[1]<1||+m[1]>12||+m[2]<1||+m[2]>31)return false;const n=new Date();let d=new Date(n.getFullYear(),+m[1]-1,+m[2]);if(ymd(d)<todayStr())d.setFullYear(d.getFullYear()+1);out.date=ymd(d);explicit=true;out.hits.push('📅 '+MON[d.getMonth()].slice(0,3)+' '+d.getDate())});
   // a weekday next to a written date ("nov 28 friday") does not move the date; "every friday" still sets the repeat
-  take(/\s(?:(every|next|on|this)\s+)?(mon|tue|tues|wed|thu|thur|thurs|fri|sat|sun)(day|sday|nesday|rsday|urday)?\s/i,m=>{const i=DOW_SUN.findIndex(d=>d.toLowerCase()===m[2].toLowerCase().slice(0,3));const every=/^every$/i.test(m[1]||'');
+  take(word('(?:(every|next|on|this)\\s+)?(mon|tue|tues|wed|thu|thur|thurs|fri|sat|sun)(day|sday|nesday|rsday|urday)?'),m=>{const i=DOW_SUN.findIndex(d=>d.toLowerCase()===m[2].toLowerCase().slice(0,3));const every=/^every$/i.test(m[1]||'');
     if(!explicit){let d=baseDate;for(let k=1;k<=7;k++){d=addDays(baseDate,k);if(fromYmd(d).getDay()===i)break}out.date=d}
     if(every){out.repeat='weekly';out.hits.push('↻ every '+DOW_SUN[i])}else if(!explicit)out.hits.push('📅 '+DOW_SUN[i]+' '+fromYmd(out.date).getDate())});
-  take(/\s(silent|mute|muted|quiet|no\s*alert)\s/i,()=>{out.notify=false;out.hits.push('🔕 silent')});
+  take(/\s\/(silent|mute|muted|quiet|no\s*alert)\s/i,()=>{out.notify=false;out.hits.push('🔕 silent')});
   take(/\s!+\s/,()=>{out.notify=true;out.hits.push('🔔 notify')});
   out.title=s.replace(/\s+/g,' ').trim();
   return out;
@@ -293,6 +298,12 @@ function carryAll(toDate){pushUndo();const ts=undoneBefore(toDate);ts.forEach(t=
 // ---------- routines ----------
 // The starter set is not stamped as an edit: turning Routines on must not let three untouched templates overwrite the
 // routines another device already has. Renaming, editing, adding or deleting one stamps it.
+// Until 0.1.47 the plain words silent, quiet, mute and "no alert" silenced a task; now that takes a slash. Routine
+// lines written before then keep their meaning: once per device (state.kw), and for a restored older backup, the
+// word that used to silence becomes /silent. Routines that have been edited or synced are stamped so the change travels.
+function slashOldWords(force){if(!force&&state.kw>=1)return false;state.kw=1;let changed=false;
+  for(const r of state.routines||[]){if(!r||!Array.isArray(r.lines))continue;r.lines=r.lines.map(l=>{if(typeof l!=='string')return l;const n=(' '+l+' ').replace(/\s(silent|mute|muted|quiet|no\s*alert)\s/i,' /silent ').trim();if(n===l.trim())return l;changed=true;return n})}
+  if(changed&&state.routinesTs>0)touchRoutines();save();return changed}
 function ensureRoutines(){if(!state.routines.length)state.routines=ROUTINE_TEMPLATE.map(r=>({id:uid(),name:r.name,lines:[...r.lines]}));save()}
 function resetRoutines(){state.routines=ROUTINE_TEMPLATE.map(r=>({id:uid(),name:r.name,lines:[...r.lines]}));touchRoutines();save()}
 function newRoutine(){const r={id:uid(),name:'New routine',lines:[]};state.routines.push(r);touchRoutines();save();return r}
@@ -317,6 +328,7 @@ function restoreFrom(text){const j=JSON.parse(text);if(!j||typeof j!=='object'||
   if(j.labels&&typeof j.labels==='object'){let ch=false;for(const [k] of COLORS){const v=j.labels[k];if(typeof v==='string'&&v.trim()&&v!==state.labels[k]){state.labels[k]=v.slice(0,40);ch=true}}if(ch){state.labelsTs=stamp(state.labelsTs);touch('labels')}}
   if(Array.isArray(j.routines)){const list=j.routines.filter(r=>r&&typeof r==='object'&&typeof r.id==='string'&&ID_RE.test(r.id)).map(r=>({id:r.id,name:typeof r.name==='string'?r.name:'Routine',lines:(Array.isArray(r.lines)?r.lines:[]).filter(l=>typeof l==='string')}));
     if(JSON.stringify(list)!==JSON.stringify(state.routines)){state.routines=list;touchRoutines()}}
+  if(!(j.kw>=1))slashOldWords(true);   // a backup from before 0.1.47: its routine lines still silence with a plain word
   op('restore',null,{tasks:tasks.length});save();return tasks.length}
 function deleteRoutine(id){state.routines=state.routines.filter(r=>r.id!==id);touchRoutines();save()}
 // Undo for the routine list: a copy taken before a delete or a reset, and the way to put it back (stamped, so it syncs).
